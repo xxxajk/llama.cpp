@@ -144,6 +144,10 @@ void llama_memory_recurrent::state_skip(llama_io_read_i & io) const {
         if (n_seq_id != 0) {
             throw std::runtime_error("failed to skip recurrent state: not a single-sequence state");
         }
+        if (rs_replay) {
+            uint32_t rs_pend;
+            io.read(&rs_pend, sizeof(rs_pend));
+        }
     }
 
     // the data, as state_write_data wrote it; the shape checks mirror state_read_data
@@ -163,7 +167,7 @@ void llama_memory_recurrent::state_skip(llama_io_read_i & io) const {
         uint64_t row_ref;
         io.read(&type_ref, sizeof(type_ref));
         io.read(&row_ref,  sizeof(row_ref));
-        if (type_ref != (int32_t) r_l[il]->type || row_ref != ggml_row_size(r_l[il]->type, hparams.n_embd_r())) {
+        if (type_ref != (int32_t) r_l[il]->type || row_ref != r_l[il]->nb[1]) {
             throw std::runtime_error("failed to skip recurrent state: r type or row size mismatch");
         }
         io.skip((size_t) cell_count * row_ref);
@@ -171,7 +175,7 @@ void llama_memory_recurrent::state_skip(llama_io_read_i & io) const {
         if (p_l[il] != nullptr) {
             uint64_t p_row_ref;
             io.read(&p_row_ref, sizeof(p_row_ref));
-            if (p_row_ref != ggml_row_size(p_l[il]->type, hparams.ple_conv_state())) {
+            if (p_row_ref != p_l[il]->nb[1]) {
                 throw std::runtime_error("failed to skip recurrent state: ple row size mismatch");
             }
             io.skip((size_t) cell_count * p_row_ref);
@@ -190,5 +194,17 @@ void llama_memory_recurrent::state_skip(llama_io_read_i & io) const {
             throw std::runtime_error("failed to skip recurrent state: s type or row size mismatch");
         }
         io.skip((size_t) cell_count * row_ref);
+    }
+
+    // rs_replay pending inputs travel with their cells
+    if (rs_replay) {
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                if (t == nullptr) continue;
+                uint64_t size_row;
+                io.read(&size_row, sizeof(size_row));
+                io.skip((size_t) cell_count * size_row);
+            }
+        }
     }
 }
