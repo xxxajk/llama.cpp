@@ -272,6 +272,18 @@ MTMD_API const char *               mtmd_input_chunk_get_id          (const mtmd
 // number of temporal positions (equals to max(t,h,w) for M-RoPE; equals to n_tokens otherwise)
 MTMD_API llama_pos                  mtmd_input_chunk_get_n_pos       (const mtmd_input_chunk * chunk);
 
+// returns true if the chunk is a placeholder (metadata only, no actual image/audio data)
+MTMD_API bool                       mtmd_input_chunk_is_placeholder  (const mtmd_input_chunk * chunk);
+
+// create a stub (placeholder) chunk with the given geometry, no actual image/audio data
+// is_audio: if true, creates an audio chunk; otherwise an image chunk
+// id: user-defined ID for the chunk
+// n_tokens: number of tokens the chunk occupies
+// n_pos: number of positions the chunk occupies
+// nx, ny: token grid dimensions (for image chunks)
+// returns nullptr on failure
+MTMD_API mtmd_input_chunk *         mtmd_input_chunk_init_stub       (const mtmd_context * ctx, bool is_audio, const char * id, uint32_t n_tokens, llama_pos n_pos, uint32_t nx, uint32_t ny);
+
 // in case you want to use custom logic to handle the chunk (i.e. KV cache management)
 // you can move the chunk ownership to your own code by copying it
 // remember to free the chunk when you are done with it

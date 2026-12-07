@@ -1,0 +1,48 @@
+diff a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp	(rejected hunks)
+@@ -6320,7 +6401,36 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     ggml_sycl_set_main_device(sycl_ctx->device);
+ 
++    // DEBUG INSTRUMENT, off unless GGML_SYCL_SYNC_EACH_OP=1.
++    // SYCL submission is asynchronous, so a kernel that faults or does not terminate is
++    // reported at the next hard sync point in the graph, not at the node that issued it.
++    // Synchronising after every dispatched node costs a full pipeline drain per node and is
++    // far too slow for normal use, but it turns "the graph died somewhere" into a node index.
++    // Pair it with UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1 so a copy enqueued onto a lost
++    // context returns DEVICE_LOST instead of spinning inside zeCommandListAppendMemoryCopy.
++    static const int sync_each_op = ggml_sycl_get_env("GGML_SYCL_SYNC_EACH_OP", 0);
++
++    ggml_tensor * pending_node = nullptr;
++    int           pending_i    = -1;
++
++    auto sync_pending = [&]() {
++        if (!sync_each_op || pending_node == nullptr) {
++            return;
++        }
++        fprintf(stderr, "[SYNC] wait  node %4d %-20s '%s' ne=[%lld,%lld,%lld,%lld]\n",
++                pending_i, ggml_op_name(pending_node->op), pending_node->name,
++                (long long) pending_node->ne[0], (long long) pending_node->ne[1],
++                (long long) pending_node->ne[2], (long long) pending_node->ne[3]);
++        fflush(stderr);
++        SYCL_CHECK(CHECK_TRY_ERROR(sycl_ctx->stream()->wait()));
++        fprintf(stderr, "[SYNC] ok    node %4d\n", pending_i);
++        fflush(stderr);
++        pending_node = nullptr;
++        pending_i    = -1;
++    };
++
+     for (int i = 0; i < cgraph->n_nodes; i++) {
++        sync_pending();
+         ggml_tensor * node = cgraph->nodes[i];
+         if (ggml_sycl_is_view_or_noop(node)) {
+             continue;
+@@ -6329,6 +6439,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             continue;
+         }
+ 
++        pending_node = node;
++        pending_i    = i;
++
+         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+         if (nodes_to_skip != 0) {
+             i += nodes_to_skip;

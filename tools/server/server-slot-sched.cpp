@@ -10,7 +10,8 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+                                              bool pos_min_is_tail, bool restored_extend_only) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -20,13 +21,23 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     const llama_pos pos_eval = res.pos_next - (has_new_tokens ? 0 : 1);
 
     // a state or a checkpoint is useful when its pos_min is below this threshold
-    const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
+    // llama_memory_hybrid[_iswa]::seq_pos_min() returns max(attn_min, recr_min), and the
+    // recurrent side keeps a single live cell whose pos is the LAST decoded position. So for
+    // any memory with a recurrent component pos_min is a TAIL, not an oldest-available
+    // position, and backing it off by n_swa makes the gate below fire even for a strict
+    // extension that needs no rewind at all. Only apply the back-off when pos_min is a real
+    // window start (PART, i.e. pure-SWA attention).
+    const auto pos_min_thold = std::max(0, pos_eval - (pos_min_is_tail ? 0 : n_swa) + (pos_min_is_tail ? 0 : 2));
 
     if (pos_min < pos_min_thold) {
         return res;
     }
 
     // search for a context checkpoint
+    if (restored_extend_only) {
+        return res;
+    }
+
     const auto it = std::find_if(
         checkpoints.rbegin(),
         checkpoints.rend(),
@@ -38,7 +49,11 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             if (cur.pos_max > res.pos_next) {
                 return false;
             }
-            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
+            // NOTE: no `cur.pos_min == pos_min_thold` clause. With the tail-aware
+            // threshold, pos_min_thold == pos_next for tail memories, so such a
+            // checkpoint restores to p0 == cell.pos and the following partial seq_rm
+            // on a recurrent cache with n_rs_seq == 0 returns false -> GGML_ABORT.
+            return cur.pos_min == 0 || cur.pos_min < pos_min_thold;
         }
     );
 

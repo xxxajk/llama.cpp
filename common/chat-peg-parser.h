@@ -74,6 +74,10 @@ class common_chat_peg_builder : public common_peg_parser_builder {
     common_chat_peg_builder() = default;
     explicit common_chat_peg_builder(common_peg_tokens tokens) : common_peg_parser_builder(std::move(tokens)) {}
 
+    // fork: Inkling. When set, standard_json_tools in the flat-keys layout (the only one Inkling uses)
+    // accepts only a JSON object as the tool arguments.
+    bool require_object_args = false;
+
     // Tag constants (from former common_chat_peg_base_builder)
     static constexpr const char * REASONING_BLOCK = "reasoning-block";
     static constexpr const char * REASONING       = "reasoning";

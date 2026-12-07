@@ -1772,4 +1772,6 @@ extern "C" {
 }
 #endif
 
+#include "llama-fork.h" // fork: the fork's additions to this API
+
 #endif // LLAMA_H

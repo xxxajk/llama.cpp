@@ -118,7 +118,7 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
 
     //
     // llama_memory_i
@@ -134,6 +134,11 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+    // a cache whose rows are rewritten in place outside the cells' own lifecycle (the k-pool indexer cache of
+    // llama_memory_hybrid_idx, whose pooled scatter re-pools rows of cells other sequences captured) is not
+    // positional: a deferred capture then copies its K/V at once (llama_io_write_i::write_tensor_positional)
+    void set_state_positional(bool v) { positional_ok = v; }
 
     void clear(bool data) override;
 
@@ -152,6 +157,12 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    // read past a single sequence's state as state_write wrote it (cell metadata, then K and V per layer),
+    // checking its shape like state_read does, without touching the cache. Throws on a mismatch
+    void state_skip(llama_io_read_i & io) const;
+
+    void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const override;
 
     //
     // llama_kv_cache specific API
@@ -193,6 +204,9 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+
+    // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
+    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -259,6 +273,7 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -340,6 +355,13 @@ private:
 
     llama_kv_cells_vec & v_cells;
 
+    // see set_state_positional
+    bool positional_ok = true;
+
+    // the key the deferred-capture hooks use for these cells: the cell store, which a cache built with
+    // mem_other shares with its source, so a mutation through either cache forces the same captures
+    const void * deferred_owner() const { return v_cells_impl.get(); }
+
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
@@ -372,13 +394,35 @@ private:
         uint32_t strm;
 
         std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
+
+        // set when the K/V bytes of these cells are positional (llama_io_write_i::write_tensor_positional):
+        // one sequence, in a cache whose cells nothing but a mutation of this cache can overwrite
+        bool         positional = false;
+        llama_seq_id seq_id     = -1;
+        llama_pos    pos_min    = -1;
+        llama_pos    pos_max    = -1;
     };
+
+    // K/V of this cache are positional for seq_id: an append-only cache (find_slot never reuses an occupied
+    // cell without a sliding window) that owns its cells (not a view of another cache's cells), and whose
+    // rows nothing rewrites in place (set_state_positional)
+    bool state_positional(llama_seq_id seq_id) const;
+
+    // a cell of seq_id in [p0, p1) also belongs to another sequence (a shift there moves it for both)
+    bool shift_shares_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
+    // a K/V slice of `cr`, through write_tensor_positional when the cells are positional
+    void state_write_kv(llama_io_write_i & io, const cell_ranges_t & cr, ggml_tensor * t, size_t offset, size_t size) const;
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
+    // flags carries LLAMA_STATE_SEQ_FLAGS_NO_CLEAR, which appends to the destination sequence instead
+    //   of replacing it, so that a base snapshot and its deltas compose into one sequence
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    // NO_CLEAR and sinfo_in compose: a mirrored cache appending a delta takes the cells its primary just
+    //   allocated for that delta, each checked usable here, see the comment at the top of state_read_meta()
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, llama_state_seq_flags flags = 0, const slot_info * sinfo_in = nullptr);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
@@ -427,6 +471,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
 
     ggml_type type_k() const;
@@ -466,6 +511,7 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
@@ -473,8 +519,8 @@ public:
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv = nullptr;
+    llama_context * lctx = nullptr;
 
     //
     // update context

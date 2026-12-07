@@ -2899,14 +2899,18 @@ static void top_k_scan_merge_f32(
     float * lv = shared_vals + tid;
     int * li = shared_idx + tid;
 
+    // -INFINITY, not -FLT_MAX. The insert test below is a strict `>`, so a row value equal
+    // to the sentinel is never selectable; with -FLT_MAX that silently excludes the
+    // smallest finite float. A slot nothing beats keeps index -1; the final pass repairs
+    // those below, so a -1 never reaches dst.
     for (int i = 0; i < k; i++) {
-        lv[i * block_size] = -FLT_MAX;
+        lv[i * block_size] = -INFINITY;
         li[i * block_size] = -1;
     }
 
     // The k-th best, cached in a register. The reject test is taken for the large
     // majority of elements scanned, and in that case touches no memory.
-    float kth = -FLT_MAX;
+    float kth = -INFINITY;
 
     for (int col = begin + tid; col < end; col += block_size) {
         float val = src_vals[col];
@@ -2938,12 +2942,13 @@ static void top_k_scan_merge_f32(
     float * fv = shared_vals + (size_t) k * block_size;
     int * fi = shared_idx + (size_t) k * block_size;
 
+    // see the note on the per-lane sentinel above
     for (int i = 0; i < k; i++) {
-        fv[i] = -FLT_MAX;
+        fv[i] = -INFINITY;
         fi[i] = -1;
     }
 
-    float fkth = -FLT_MAX;
+    float fkth = -INFINITY;
 
     // Candidates are visited in the same (t, i) order as before, so tie-breaking is
     // unchanged.
@@ -2979,8 +2984,52 @@ static void top_k_scan_merge_f32(
     }
 
     if (out_vals) {
+        // An intermediate partition result for the second launch. A slot left at index -1
+        // carries the value -INFINITY, which that pass's strict `>` never accepts, so the
+        // -1 cannot be selected there and is not repaired here.
         for (int i = 0; i < k; i++) {
             out_vals[i] = fv[i];
+        }
+    } else {
+        // Final output. A slot keeps its sentinel index whenever fewer than k of the row's
+        // values compare greater than -INFINITY: an all -INFINITY row, or any row with
+        // fewer than k finite values. Writing -1 out as though it were a selected column is
+        // an out-of-range index that the consumer then uses (ggml_get_rows /
+        // ggml_set_rows), which on a GPU is an out-of-bounds device access, not a wrong
+        // number.
+        //
+        // ggml_top_k asserts k <= ne00, so there are always enough columns to finish the
+        // row. What the op guarantees is k DISTINCT column indices in [0, ne00); which of
+        // a set of tied columns is taken is not part of the contract, and every column
+        // left unselected here is tied at the sentinel, so the multiset of selected values
+        // is the same whichever of them is used. Filling each hole with the lowest column
+        // not already selected satisfies that with no extra state. fi holds original
+        // column indices on both launch shapes (the merge pass maps through src_map), so
+        // the repair works in the row's own column space. k <= 32 here and only one
+        // work-item runs this, so the O(k^2) scan costs nothing.
+        //
+        // The largest column this can reach is k-1 (h holes take the h smallest integers
+        // outside a set of k-h already-selected columns), so it is always in range, and
+        // the result is always k distinct columns.
+        int next_col = 0;
+        for (int i = 0; i < k; i++) {
+            if (fi[i] >= 0) {
+                continue;
+            }
+            for (bool taken = true; taken; ) {
+                taken = false;
+                for (int j = 0; j < k; j++) {
+                    if (fi[j] == next_col) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (taken) {
+                    next_col++;
+                }
+            }
+            fi[i] = next_col;
+            next_col++;
         }
     }
 
@@ -3021,7 +3070,9 @@ static void top_k_f32_sycl(
     int nsplit = 1;
     if (ncols >= min_cols) {
         // A partition is then always >= split_block = 128 columns, hence always more than
-        // the k <= 32 ceiling, so no pass is ever padded with -FLT_MAX sentinels.
+        // the k <= 32 ceiling. A partition can still end with sentinel slots when fewer
+        // than k of its values are finite; see top_k_scan_merge_f32 for how those are
+        // kept out of dst.
         const int64_t want = ncols / split_block;
         nsplit = (int) (want > max_splits ? max_splits : want);
     }
@@ -3528,7 +3579,36 @@ inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * 
                          main_stream, ctx.device, ctx.pool());
 }
 
+// DEBUG INSTRUMENT, off unless GGML_SYCL_SET_ROWS_CHECK=1.
+// Reports the index range GGML_OP_TOP_K produced. Its consumers are ggml_get_rows and
+// ggml_set_rows, so an index outside [0, ne00) here becomes an out-of-bounds device access
+// several nodes later, where it is unattributable.
+static void ggml_sycl_top_k_check(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    static const int check = ggml_sycl_get_env("GGML_SYCL_SET_ROWS_CHECK", 0);
+    if (!check) {
+        return;
+    }
+    const size_t n = ggml_nbytes(dst);
+    std::vector<char> h(n);
+    ctx.stream()->memcpy(h.data(), dst->data, n);
+    ctx.stream()->wait();
+    const int32_t * v   = (const int32_t *) h.data();
+    const int64_t   cnt = (int64_t) (n / sizeof(int32_t));
+    int32_t lo = INT32_MAX, hi = INT32_MIN;
+    for (int64_t i = 0; i < cnt; i++) {
+        lo = std::min(lo, v[i]);
+        hi = std::max(hi, v[i]);
+    }
+    const int64_t ncols = dst->src[0] ? dst->src[0]->ne[0] : -1;
+    fprintf(stderr, "[TOP_K_CHECK] dst='%s' ne=[%lld,%lld,%lld,%lld] src0_ncols=%lld min=%d max=%d\n",
+            dst->name, (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2],
+            (long long) dst->ne[3], (long long) ncols, lo, hi);
+    fflush(stderr);
+}
+
 static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+
     const ggml_tensor * src0 = dst->src[0];
 
     GGML_ASSERT(src0);
@@ -6434,6 +6514,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             break;
         case GGML_OP_TOP_K:
             ggml_sycl_op_top_k(ctx, dst);
+            ggml_sycl_top_k_check(ctx, dst);
             break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             ggml_sycl_op_timestep_embedding(ctx, dst);
@@ -6774,8 +6855,37 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    // DEBUG INSTRUMENT, off unless GGML_SYCL_SYNC_EACH_OP=1.
+    // SYCL submission is asynchronous, so a kernel that faults or does not terminate is
+    // reported at the next hard sync point in the graph, not at the node that issued it.
+    // Synchronising after every dispatched node costs a full pipeline drain per node and is
+    // far too slow for normal use, but it turns "the graph died somewhere" into a node index.
+    // Pair it with UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1 so a copy enqueued onto a lost
+    // context returns DEVICE_LOST instead of spinning inside zeCommandListAppendMemoryCopy.
+    static const int sync_each_op = ggml_sycl_get_env("GGML_SYCL_SYNC_EACH_OP", 0);
+
+    ggml_tensor * pending_node = nullptr;
+    int           pending_i    = -1;
+
+    auto sync_pending = [&]() {
+        if (!sync_each_op || pending_node == nullptr) {
+            return;
+        }
+        fprintf(stderr, "[SYNC] wait  node %4d %-20s '%s' ne=[%lld,%lld,%lld,%lld]\n",
+                pending_i, ggml_op_name(pending_node->op), pending_node->name,
+                (long long) pending_node->ne[0], (long long) pending_node->ne[1],
+                (long long) pending_node->ne[2], (long long) pending_node->ne[3]);
+        fflush(stderr);
+        SYCL_CHECK(CHECK_TRY_ERROR(sycl_ctx->stream()->wait()));
+        fprintf(stderr, "[SYNC] ok    node %4d\n", pending_i);
+        fflush(stderr);
+        pending_node = nullptr;
+        pending_i    = -1;
+    };
+
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        sync_pending();
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
             continue;
@@ -6801,6 +6911,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
         }
+
+        pending_node = node;
+        pending_i    = i;
 
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         if (nodes_to_skip != 0) {
@@ -6910,6 +7023,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         GGML_ASSERT(ok);
     }
+
+    sync_pending();
 }
 
 #ifdef GGML_SYCL_GRAPH

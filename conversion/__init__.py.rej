@@ -1,0 +1,18 @@
+diff a/conversion/__init__.py b/conversion/__init__.py	(rejected hunks)
+@@ -134,6 +134,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "HYV3ForCausalLM": "hunyuan",
+     "HYV4ForCausalLM": "hy_v4",
+     "IQuestCoderForCausalLM": "llama",
++    "InklingForConditionalGeneration": "inkling",  # fork: Inkling
++    "InstellaMoEForCausalLM": "deepseek",  # fork: InstellaMoE
+     "InternLM2ForCausalLM": "internlm",
+     "InternLM3ForCausalLM": "internlm",
+     "JAISLMHeadModel": "jais",
+@@ -336,6 +338,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
+     "GraniteSpeechPlusForConditionalGeneration": "granite",
+     "HunYuanVLForConditionalGeneration": "hunyuan",
+     "Idefics3ForConditionalGeneration": "smolvlm",
++    "InklingForConditionalGeneration": "inkling",  # fork: Inkling
+     "InternVisionModel": "internvl",
+     "JanusForConditionalGeneration": "januspro",
+     "KimiK25ForConditionalGeneration": "kimivl",

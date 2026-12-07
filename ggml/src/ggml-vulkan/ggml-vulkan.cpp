@@ -9528,7 +9528,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t workgroups_y = (uint32_t)neq2;
     uint32_t workgroups_z = (uint32_t)neq3;
 
-    const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
+    const ggml_prec fa_prec = ggml_prec_get_acc(dst);
+    const bool f32acc = !ctx->device->fp16 || k->type == GGML_TYPE_BF16 ||
+        (fa_prec != GGML_PREC_UNDEFINED && fa_prec <= GGML_PREC_F32);
 
     // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
     auto is_dense_kv_cache = [](const ggml_tensor * t) {

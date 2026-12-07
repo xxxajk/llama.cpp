@@ -196,6 +196,10 @@ void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (state_read_skip(io, seq_id, flags)) { // fork: SKIP_POSITIONAL / SKIP_SIDE loads
+        return;
+    }
+
     mem_attn->state_read(io, seq_id, flags);
 
     try {

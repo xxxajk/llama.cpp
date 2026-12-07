@@ -1,0 +1,9 @@
+diff a/src/llama-arch.h b/src/llama-arch.h	(rejected hunks)
+@@ -135,6 +136,7 @@ enum llm_arch {
+     LLM_ARCH_OPENAI_MOE,
+     LLM_ARCH_LFM2,
+     LLM_ARCH_LFM2MOE,
++    LLM_ARCH_INKLING, // fork: Inkling
+     LLM_ARCH_DREAM,
+     LLM_ARCH_SMALLTHINKER,
+     LLM_ARCH_LLADA,

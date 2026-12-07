@@ -1,0 +1,14 @@
+diff a/tools/server/server-context.h b/tools/server/server-context.h	(rejected hunks)
+@@ -53,6 +53,12 @@ struct server_context_meta {
+     uint64_t model_n_params;
+     uint64_t model_size;
+     std::string model_ftype;
++
++    // fork: auto disk cache. Last, with default initialisers, so that get_meta()'s positional initialiser does
++    // not name them: get_meta_disk_cache() sets them (server_context_impl::meta_fill).
++    uint64_t fp_mmproj = 0; // gguf-header hash of the loaded mmproj file (0 when text-only)
++    // the auto disk cache's capabilities for this model's memory class (null when the cache is off)
++    json auto_cache_caps = nullptr;
+ };
+ 
+ enum server_state {

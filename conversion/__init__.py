@@ -152,6 +152,8 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "HYV4ForCausalLM": "hy_v4",
     "HYV4FlashForCausalLM": "hy_v4_flash",
     "IQuestCoderForCausalLM": "llama",
+    "InklingForConditionalGeneration": "inkling",  # fork: Inkling
+    "InstellaMoEForCausalLM": "deepseek",  # fork: InstellaMoE
     "Inkling2ForCausalLM": "inkling2",
     "Inkling2LoopForCausalLM": "inkling2",
     "Inkling2ForConditionalGeneration": "inkling2",
@@ -405,6 +407,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "HYV4FlashForCausalLM": "hy_v4_flash",
     "HYV4FlashForConditionalGeneration": "hy_v4_flash",
     "Idefics3ForConditionalGeneration": "smolvlm",
+    "InklingForConditionalGeneration": "inkling",  # fork: Inkling
     "Inkling2ForConditionalGeneration": "inkling2",
     "Inkling2LoopForConditionalGeneration": "inkling2",
     "InternVisionModel": "internvl",

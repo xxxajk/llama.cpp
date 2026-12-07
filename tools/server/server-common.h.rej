@@ -1,0 +1,11 @@
+diff a/tools/server/server-common.h b/tools/server/server-common.h	(rejected hunks)
+@@ -348,6 +373,9 @@ struct server_chat_params {
+     std::string reasoning_budget_message;
+     std::string media_path;
+     bool force_pure_content = false;
++    // set when the auto disk cache places a system-prompt node: chat requests then carry
++    // "preamble_end_chars" for it (see server_preamble_cache)
++    std::shared_ptr<server_preamble_cache> preamble_cache;
+ };
+ 
+ // used by /completions endpoint

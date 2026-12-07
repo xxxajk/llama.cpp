@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-context-state-ext.h" // fork
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -526,6 +527,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        mem_v_trans = !cparams.flash_attn;
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
@@ -620,6 +622,9 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // a deferred capture made on this context takes its bytes while the caches still exist
+    llama_state_deferred_before_free_ctx(this);
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -3509,11 +3514,17 @@ private:
 
 class llama_io_read_file : public llama_io_read_i {
 public:
-    llama_io_read_file(llama_file * f) : file(f) {}
+    llama_io_read_file(llama_file * f) : file(f), size_left(f->size() - f->tell()) {}
 
     void read(void * dst, size_t size) override {
+        // llama_file's buffered read clamps a read at EOF and returns without error, so a truncated
+        // state file would otherwise feed stale bytes into the cache and trip an assert afterwards
+        if (size > size_left) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
         file->read_raw(dst, size);
         size_read += size;
+        size_left -= size;
     }
 
     void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
@@ -3526,9 +3537,19 @@ public:
         return size_read;
     }
 
+    void skip(size_t size) override {
+        if (size > size_left) {
+            throw std::runtime_error("unexpectedly reached end of file");
+        }
+        file->seek(size, SEEK_CUR);
+        size_read += size;
+        size_left -= size;
+    }
+
 private:
     llama_file * file;
     size_t size_read = 0;
+    size_t size_left;
     std::vector<uint8_t> temp_buffer;
 };
 
@@ -4014,7 +4035,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     return true;
 }
 
-size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags) {
     llama_file file(filepath, "rb");
 
     // version checks
@@ -4056,7 +4077,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     {
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
-        const size_t nread = state_seq_read_data(io, seq_id, 0);
+        const size_t nread = state_seq_read_data(io, seq_id, flags);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
@@ -4081,6 +4102,28 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     // save the context state using stream saving
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, 0);
+
+    const size_t res = file.tell();
+    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+
+    return res;
+}
+
+size_t llama_context::state_seq_save_file_range(llama_seq_id seq_id, const char * filepath, llama_pos p0, llama_pos p1, const llama_token * tokens, size_t n_token_count) {
+    llama_file file(filepath, "wb");
+
+    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+
+    // save the prompt
+    file.write_u32((uint32_t) n_token_count);
+    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+
+    // save only the [p0, p1) slice of the sequence state using stream saving
+    llama_io_write_file io(&file);
+    if (memory) {
+        memory->state_write_range(io, seq_id, p0, p1, 0);
+    }
 
     const size_t res = file.tell();
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
@@ -4143,6 +4186,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (!llama_state_seq_flags_supported(memory.get(), flags, __func__)) { // fork
+        return 0;
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -4577,6 +4623,13 @@ llama_context * llama_init_from_model(
                 }
             }
         }
+    }
+
+    // quantized V forces the dense path, which transposes V - invalid for a block-quantized tensor
+    if (model->arch == LLM_ARCH_INKLING && ggml_is_quantized(params.type_v)) {
+        LLAMA_LOG_ERROR("%s: model does not support a quantized V cache (%s)",
+            __func__, ggml_type_name(params.type_v));
+        return nullptr;
     }
 
     if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {

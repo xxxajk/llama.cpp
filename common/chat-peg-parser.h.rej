@@ -1,0 +1,12 @@
+diff a/common/chat-peg-parser.h b/common/chat-peg-parser.h	(rejected hunks)
+@@ -59,6 +59,10 @@ constexpr size_t COMMON_CHAT_MAX_PERMUTE = 6;
+ 
+ class common_chat_peg_builder : public common_peg_parser_builder {
+   public:
++    // fork: Inkling. When set, standard_json_tools in the flat-keys layout (the only one Inkling uses)
++    // accepts only a JSON object as the tool arguments.
++    bool require_object_args = false;
++
+     // Tag constants (from former common_chat_peg_base_builder)
+     static constexpr const char * REASONING_BLOCK = "reasoning-block";
+     static constexpr const char * REASONING       = "reasoning";

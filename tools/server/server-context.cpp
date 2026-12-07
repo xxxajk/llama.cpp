@@ -4,6 +4,7 @@
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-disk-cache.h" // fork: auto disk cache
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
@@ -268,7 +269,7 @@ struct server_batch {
     }
 };
 
-struct server_slot {
+struct server_slot : server_slot_disk_cache { // fork: auto disk cache state
     int id;
 
     llama_context * ctx_tgt = nullptr;
@@ -439,6 +440,8 @@ struct server_slot {
     int32_t n_gen_last = 0;
 
     void reset() {
+        reset_disk_cache(); // fork: auto disk cache
+
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
@@ -692,6 +695,7 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+            release_disk_cache(); // fork: auto disk cache
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
@@ -948,6 +952,17 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
     const auto & chunk = input_tokens.find_chunk(idx);
     int32_t res = 0;
 
+    // stub tripwire: a placeholder chunk (identity-only, no pixels/samples, e.g. one rehydrated
+    // by a manual media restore) can never be encoded. No request-driven path puts one here
+    // (request chunks always carry real data), so reaching this means the slot's state is
+    // inconsistent. Refuse rather than fail mid-decode with the sequence half-written; the
+    // caller turns a non-zero return into send_error() + slot.release().
+    if (mtmd_input_chunk_is_placeholder(chunk.get())) {
+        SLT_ERR(slot, "refusing to encode a placeholder media chunk, idx = %zu\n", idx);
+        return -1;
+    }
+
+
     auto try_decode = [&]() -> int32_t {
         if (mbatch) {
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
@@ -1088,6 +1103,7 @@ public:
     }
 
     ~server_context_impl() {
+        disk_cache_destruct(); // fork: auto disk cache
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1095,8 +1111,10 @@ public:
         }
     }
 
-    server_metrics get_metrics() const {
-        return metrics;
+    server_metrics get_metrics() {
+        server_metrics m = metrics;
+        auto_metrics_fill(m);
+        return m;
     }
 
     void reset_metrics_bucket() {
@@ -1182,7 +1200,10 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+        fp_mmproj = 0;
     }
+
+#include "server-context-disk-cache.inc" // fork: the auto disk cache's members of server_context_impl
 
     void handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
@@ -1192,6 +1213,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            aw_def_force_all("sleep"); // the context is freed next
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1429,6 +1451,10 @@ private:
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
+            if (!mmproj_fingerprint_load(mmproj_path)) { // fork: auto disk cache
+                return false;
+            }
+
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
             init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
@@ -1469,6 +1495,7 @@ private:
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
+        memory_caps_init(); // fork: auto disk cache
 
         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
@@ -1662,6 +1689,8 @@ private:
         // propagate new defaults back to caller
         params = params_base;
 
+        auto_cache_on_load(); // fork: auto disk cache
+
         if (!is_resume) {
             return init();
         }
@@ -1690,6 +1719,9 @@ private:
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
+        queue_tasks.on_idle_flush(
+            [this]() { return auto_idle_next_deadline(); },
+            [this]() { auto_idle_flush(); });
 
         metrics.init();
 
@@ -1773,6 +1805,7 @@ private:
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* json_schema           */ params_base.sampling.json_schema
             };
+            preamble_cache_init(); // fork: auto disk cache
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
@@ -1845,6 +1878,7 @@ private:
 
         for (auto & slot : slots) {
             if (slot.id != id_slot_keep && !slot.is_processing()) {
+                idle_slot_save(slot); // fork: auto disk cache
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                 if (slot.prompt_save(*prompt_cache)) {
@@ -1870,6 +1904,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
+        const size_t n_lcp_before = slot.prompt.tokens.get_common_prefix(task.tokens);
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
@@ -1885,6 +1920,8 @@ private:
                 }
             }
         }
+        const size_t n_lcp_after = slot.prompt.tokens.get_common_prefix(task.tokens);
+        slot.n_ram_loaded_pending = n_lcp_after > n_lcp_before ? (int32_t) n_lcp_after : 0;
 
         prompt_cache->update();
 
@@ -1942,6 +1979,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        logits_capture_reset(slot); // fork: auto disk cache
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -2089,6 +2128,7 @@ private:
             slot.smpl.reset();
         }
 
+        ctx_boundary_stash(slot, task); // fork: auto disk cache
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
@@ -2260,7 +2300,8 @@ private:
         return slot.has_next_token; // continue
     }
 
-    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx) const {
+    void populate_token_probs(const server_slot & slot, completion_token_output & result, bool post_sampling, bool special, int idx,
+                              const float * logits = nullptr) const {
         const size_t n_probs_request = slot.task->params.sampling.n_probs;
 
         if (post_sampling) {
@@ -2292,7 +2333,10 @@ private:
                 });
             }
         } else {
-            std::vector<llama_token_data> cur = get_token_probabilities(ctx_tgt, idx, n_probs_request);
+            // `logits`: a full-vocab row held outside the context (the restore-continue path's saved logits)
+            std::vector<llama_token_data> cur = logits
+                ? get_token_probabilities_from_logits(logits, llama_vocab_n_tokens(llama_model_get_vocab(model_tgt)), n_probs_request)
+                : get_token_probabilities(ctx_tgt, idx, n_probs_request);
             const size_t max_probs = cur.size();
             const size_t n_probs = std::min(max_probs, n_probs_request);
 
@@ -2710,7 +2754,18 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
-        const int id_task = slot.task->id;
+        // Checkpoints disabled: nothing to create. Gated HERE rather than at the call sites because
+        // the prefill caller checks it (do_checkpoint) but the three restore-time synth sites do not,
+        // and with n_ctx_checkpoints == 0 the make-room loop below is `size() >= 0`, always true, so it
+        // would take front() of an empty list. --ctx-checkpoints 0 is accepted unvalidated by
+        // common/arg.cpp, so a disk restore under it reached that.
+        if (params_base.n_ctx_checkpoints <= 0) {
+            return;
+        }
+
+        // slot.task is null when create_checkpoint is called from do_slot_restore (a restore has
+        // no active task); use -1 so the restored checkpoint is simply not tied to a current task.
+        const int id_task = slot.task ? slot.task->id : -1;
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -3061,6 +3116,8 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    reclaim_save(slot, task); // fork: auto disk cache
+
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
@@ -3174,6 +3231,7 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+                    metrics_result_fill(res.get()); // fork: auto disk cache
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -3222,6 +3280,10 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    if (manual_save_refused(task, filename)) { // fork: auto disk cache
+                        break;
+                    }
+
                     std::vector<char> packed;
                     try {
                         packed = slot->prompt.tokens.serialize();
@@ -3230,18 +3292,32 @@ private:
                         break;
                     }
 
+                    // fork: written to a per-writer temp name and renamed over the target, so a save that
+                    // fails at any point (refused, or the write itself) leaves the previous file and its
+                    // sidecars as they were. Only once the new file is complete are the old sidecars
+                    // removed: a fork-format save under the same name may have left a .meta, and the
+                    // restore dispatches on .meta, so none may outlive the file it described.
                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                    const std::string tmp = filepath + "." + std::to_string((long) getpid()) + ".manual.tmp";
                     const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
+                        ctx_tgt, tmp.c_str(), slot->id,
                         reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
                     if (nwrite == 0) {
+                        std::error_code ec;
+                        std::filesystem::remove(tmp, ec);
                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
                         break;
                     }
 
+                    // fork: appended to the temp file, so the published file is complete or absent
                     size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+                    if (!save_slot_checkpoints(tmp, *slot, nwrite_ckpt)) {
+                        std::error_code ec;
+                        std::filesystem::remove(tmp, ec);
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    if (!manual_save_publish(task, slot, filepath, tmp, nwrite)) { // fork: auto disk cache
                         break;
                     }
 
@@ -3284,6 +3360,10 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    if (manual_restore_meta(task, slot, id_slot, filename, filepath, t_start)) { // fork: auto disk cache
+                        break;
+                    }
+
                     size_t nread = 0;
                     try {
                         size_t n_packed = 0;
@@ -3299,6 +3379,8 @@ private:
                         packed.resize(n_packed);
 
                         server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+                        manual_restore_check_fp(filepath, restored); // fork: auto disk cache
 
                         if (restored.size() > (size_t) slot->n_ctx) {
                             throw std::runtime_error("Restored prompt does not fit in the slot context");
@@ -3318,6 +3400,7 @@ private:
 
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                    manual_restore_finish(slot, filepath, nread_ckpt > 0); // fork: auto disk cache
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     const int64_t t_end = ggml_time_us();
@@ -3535,6 +3618,7 @@ private:
     }
 
     void update_slots() {
+        aw_def_trickle(); // an overdue deferred copy advances a slice per iteration
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3663,6 +3747,8 @@ private:
                 break; // stop any further processing
             }
         }
+
+        prefill_nodes_save(); // fork: auto disk cache
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -3975,6 +4061,7 @@ private:
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
+            int  n_aw_deferred = 0; // new tasks waiting for a queued prefix to be published
 
             iterate(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
@@ -4010,6 +4097,10 @@ private:
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
+                    if (slot.state == SLOT_STATE_STARTED && auto_pending_defer(slot, input_tokens)) {
+                        n_aw_deferred++;
+                        return; // stays STARTED: re-checked next iteration, the other slots keep running
+                    }
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
 
@@ -4098,9 +4189,13 @@ private:
                                 return;
                             }
 
+                            shared_prefix_note(slot); // fork: auto disk cache
+
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                auto_restore_lookup(slot, input_tokens, n_past); // fork: auto disk cache
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4190,6 +4285,10 @@ private:
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
+                            if (restore_continue(slot, n_past, pos_next)) { // fork: auto disk cache
+                                return;
+                            }
+
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
@@ -4240,7 +4339,10 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                const bool pos_min_is_tail = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+                                const bool restored_extend_only = restored_extend_only_get(slot, has_new_tokens, pos_min_is_tail, n_past); // fork: auto disk cache
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, pos_min_is_tail, restored_extend_only);
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -4289,15 +4391,31 @@ private:
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
+                            // if the prompt ends with a media chunk, the decrement lands strictly inside
+                            // it and keep_first(n_past) below would throw (latent upstream crash: reachable
+                            // whenever a fully cached prompt ends with an image — a whole-snapshot disk
+                            // restore hits it routinely). Clamp down to the enclosing chunk's start so the
+                            // chunk is re-decoded whole, which also satisfies the >=1-token requirement.
+                            while (n_past > 0 && !slot.prompt.tokens.boundary_is_chunk_safe((size_t) n_past)) {
+                                n_past--;
+                            }
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        // for the periodic checkpoints: did this task restore from disk, and how much did the slot hold
+                        const bool    restored_now  = slot.n_auto_restored_pending > 0;
+                        const int32_t n_resident    = (int32_t) slot.prompt.n_tokens();
+                        const int32_t restored_unit = restored_now ? (int32_t) slot.disk_unit_pending : -1;
+
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
+                        auto_restore_account(slot, n_past);
 
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        prefill_nodes_arm(slot, input_tokens, n_past, restored_now, n_resident, restored_unit); // fork: auto disk cache
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -4472,6 +4590,10 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        if (prefill_nodes_stop(slot)) { // fork: auto disk cache
+                            break;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4517,6 +4639,7 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.cold_prefill_open = false; // the prompt this prefill was for is complete
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -4570,6 +4693,8 @@ private:
                     slot_batched = &slot;
                 }
             });
+
+            aw_pending_wait(n_aw_deferred); // fork: auto disk cache
         }
     }
 
@@ -4852,6 +4977,8 @@ private:
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
+            logits_capture(slot, tok_idx); // fork: auto disk cache
+
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
@@ -4882,7 +5009,9 @@ private:
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
+                const bool save = auto_save_after_response_wanted(slot);
                 slot.release();
+                response_node_save(slot, save); // fork: auto disk cache
 
                 return;
             }
@@ -4932,6 +5061,10 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
+                // the row the last accepted token was sampled from, for the logits capture below
+                const int32_t i_row_last = accepted.size() <= spec_i_batch.size() ?
+                    spec_i_batch[accepted.size() - 1] : -1;
+
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
@@ -4974,6 +5107,8 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+
+                logits_capture_spec(slot, i_row_last, n_draft, accepted); // fork: auto disk cache
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5026,7 +5161,9 @@ private:
                 if (!process_token(result, slot)) {
                     slot.print_timings();
                     send_final_response(slot);
+                    const bool save = auto_save_after_response_wanted(slot);
                     slot.release();
+                    response_node_save(slot, save); // fork: auto disk cache
 
                     return;
                 }
@@ -5179,6 +5316,10 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    // graceful shutdown: the queue loop has exited (no update_slots running) but the
+    // backend is still alive — llama_backend_free() runs later, in the caller's
+    // clean_up(). Last safe point to persist slots' warm KV to the auto disk cache.
+    impl->auto_save_slots_at_shutdown();
 }
 
 void server_context::terminate() {
@@ -5250,6 +5391,13 @@ server_context_meta server_context::get_meta() const {
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
     };
+}
+
+// fork: auto disk cache
+server_context_meta server_context::get_meta_disk_cache() const {
+    server_context_meta meta = get_meta();
+    impl->meta_fill(meta);
+    return meta;
 }
 
 // generator-like API for HTTP response generation
@@ -5365,6 +5513,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;
+            server_task_message_delimiters(task, ctx_server.vocab, data, chat_session.has_template()); // fork: auto disk cache
+            server_task_preamble_end(task, *meta, ctx_server.vocab, data, prompt, inputs.size()); // fork: auto disk cache
 
             // OAI-compat
             task.params.res_type          = res_type;
@@ -5706,6 +5856,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         }
     }
 
+    server_props_disk_cache(meta, props); // fork: auto disk cache
+
     return props;
 }
 
@@ -5895,6 +6047,8 @@ void server_routes::init_routes() {
         } else {
             res->ok(get_res_props(*meta, params, false));
         }
+        // note: fp_mmproj is injected inside get_res_props() so that it also reaches cached_props
+        //       and therefore survives the sleeping branch above
         return res;
     };
 

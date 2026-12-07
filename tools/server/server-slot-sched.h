@@ -28,9 +28,17 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // token offset where the leading system preamble ends, the position of the mid-prefill system
+    // node: the template-generic preamble end (task params preamble_end) or, without one, the first
+    // user message from the message delimiters (common_chat_msg_spans::first_user_message_pos()).
+    // Computed once at task launch and stashed here so the arming site reads it off the persistent
+    // prompt, not the transient task. -1 when there is none → the node is not armed (no-op).
+    int32_t ctx_boundary = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        ctx_boundary = -1;
     }
 
     int n_tokens() const {
@@ -38,11 +46,13 @@ struct server_prompt {
     }
 
     server_prompt clone() const {
-        return server_prompt {
+        server_prompt p {
             tokens.clone(),
             checkpoints,
             lora,
         };
+        p.ctx_boundary = ctx_boundary;
+        return p;
     }
 
     // n_prefix: tokens shared with the new prompt, must be > 0
@@ -50,7 +60,8 @@ struct server_prompt {
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+                                  bool pos_min_is_tail = false, bool restored_extend_only = false) const;
 };
 
 struct server_prompt_data {

@@ -1,0 +1,34 @@
+diff a/conversion/base.py b/conversion/base.py	(rejected hunks)
+@@ -287,8 +287,17 @@ class ModelBase:
+                             data_gen = lambda data=data_torch: LazyTorchTensor.from_eager(data)  # noqa: E731
+                         else:
+                             data_gen = lambda data=data_torch: data  # noqa: E731
++                    # the index maps each tensor to one shard; a duplicate would silently overwrite it
++                    if weight_map and name in weight_map and weight_map[name] != part_name:
++                        raise ValueError(
++                            f"tensor '{name}' found in '{part_name}' but the index assigns "
++                            f"it to '{weight_map[name]}'; refusing to load a wrong-shard copy")
+                     if titem := self.filter_tensors((name, data_gen)):
+                         tname, tgen = titem
++                        if tname in tensors:
++                            raise ValueError(
++                                f"duplicate tensor '{tname}' found in multiple model parts; "
++                                f"refusing to silently overwrite")
+                         tensors[tname] = tgen
+ 
+         # verify tensor name presence and identify potentially missing files
+@@ -1398,6 +1410,14 @@ class ModelBase:
+ 
+     def write(self):
+         self.prepare_tensors()
++        # zero tensors means the shards were never discovered, yet a metadata-only GGUF logs success
++        n_written = sum(len(shard) for shard in self.gguf_writer.tensors)
++        if n_written == 0:
++            raise ValueError(
++                "no tensors were written: the model shards could not be found. "
++                "Check that the safetensors filenames are discoverable (they must "
++                "start with 'model') or that model.safetensors exists."
++            )
+         self.prepare_metadata(vocab_only=False)
+         self.gguf_writer.write_header_to_file(path=self.fname_out)
+         self.gguf_writer.write_kv_data_to_file()

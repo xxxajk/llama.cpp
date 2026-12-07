@@ -1,0 +1,221 @@
+diff a/tools/server/server-context.cpp b/tools/server/server-context.cpp	(rejected hunks)
+@@ -1,6 +1,7 @@
+ #include "server-context.h"
+ #include "server-chat.h"
+ #include "server-common.h"
++#include "server-disk-cache.h" // fork: auto disk cache
+ #include "server-decision.h"
+ #include "server-http.h"
+ #include "server-task.h"
+@@ -592,6 +595,7 @@ struct server_slot {
+             t_last_used = ggml_time_us();
+ 
+             state = SLOT_STATE_IDLE;
++            release_disk_cache(); // fork: auto disk cache
+ 
+             // do not keep context of the child slots - the parent's context is enough
+             if (task->is_child()) {
+@@ -1343,6 +1369,7 @@ private:
+         }
+ 
+         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
++        memory_caps_init(); // fork: auto disk cache
+ 
+         // Necessary similarity of prompt for slot selection
+         slot_prompt_similarity = params_base.slot_prompt_similarity;
+@@ -1629,6 +1661,7 @@ private:
+                 /* media_path            */ params_base.media_path,
+                 /* force_pure_content    */ params_base.force_pure_content_parser
+             };
++            preamble_cache_init(); // fork: auto disk cache
+ 
+             {
+                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
+@@ -1780,6 +1813,8 @@ private:
+         }
+ 
+         if (ret) {
++            reclaim_save(ret, task); // fork: auto disk cache
++
+             update_cache = update_cache && prompt_cache;
+ 
+             // cache prompts only for completion tasks
+@@ -1792,9 +1827,12 @@ private:
+ 
+                 ret->prompt_save(*prompt_cache);
+ 
++                const size_t n_lcp_before = ret->prompt.tokens.get_common_prefix(task.tokens);
+                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                     ret->prompt_clear();
+                 }
++                const size_t n_lcp_after = ret->prompt.tokens.get_common_prefix(task.tokens);
++                ret->n_ram_loaded_pending = n_lcp_after > n_lcp_before ? (int32_t) n_lcp_after : 0;
+ 
+                 prompt_cache->update();
+ 
+@@ -1851,6 +1889,8 @@ private:
+     }
+ 
+     bool launch_slot_with_task(server_slot & slot, server_task && task) {
++        logits_capture_reset(slot); // fork: auto disk cache
++
+         // process per-request lora adapters
+         if (!task.params.lora.empty()) {
+             auto task_loras = construct_lora_list(task.params.lora);
+@@ -2792,6 +2848,7 @@ private:
+                     if (params_base.cache_idle_slots) {
+                         for (auto & slot : slots) {
+                             if (!slot.is_processing()) {
++                                idle_slot_save(slot); // fork: auto disk cache
+                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
+ 
+                                 if (slot.prompt_save(*prompt_cache)) {
+@@ -2926,20 +2988,33 @@ private:
+                         break;
+                     }
+ 
++                    // fork: written to a per-writer temp name and renamed over the target, so a save that
++                    // fails at any point (refused, or the write itself) leaves the previous file and its
++                    // sidecars as they were. Only once the new file is complete are the old sidecars
++                    // removed: a fork-format save under the same name may have left a .meta, and the
++                    // restore dispatches on .meta, so none may outlive the file it described.
+                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
++                    const std::string tmp = filepath + "." + std::to_string((long) getpid()) + ".manual.tmp";
+                     const size_t nwrite = llama_state_seq_save_file(
+-                        ctx_tgt, filepath.c_str(), slot->id,
++                        ctx_tgt, tmp.c_str(), slot->id,
+                         reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                     if (nwrite == 0) {
++                        std::error_code ec;
++                        std::filesystem::remove(tmp, ec);
+                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+                         break;
+                     }
+-
++                    // fork: appended to the temp file, so the published file is complete or absent
+                     size_t nwrite_ckpt = 0;
+-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
++                    if (!save_slot_checkpoints(tmp, *slot, nwrite_ckpt)) {
++                        std::error_code ec;
++                        std::filesystem::remove(tmp, ec);
+                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
+                         break;
+                     }
++                    if (!manual_save_publish(task, slot, filepath, tmp, nwrite)) { // fork: auto disk cache
++                        break;
++                    }
+ 
+                     const int64_t t_end = ggml_time_us();
+                     const double t_save_ms = (t_end - t_start) / 1000.0;
+@@ -3008,6 +3089,7 @@ private:
+ 
+                     // nread is the end offset of the llama state payload within the file
+                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
++                    manual_restore_finish(slot, filepath, nread_ckpt > 0); // fork: auto disk cache
+ 
+                     const int64_t t_end = ggml_time_us();
+                     const double t_restore_ms = (t_end - t_start) / 1000.0;
+@@ -3156,6 +3238,7 @@ private:
+ #endif
+ 
+     void update_slots() {
++        aw_def_trickle(); // an overdue deferred copy advances a slice per iteration
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+         int64_t t_start = ggml_time_us();
+@@ -3267,6 +3350,8 @@ private:
+                 break; // stop any further processing
+             }
+         }
++
++        prefill_nodes_save(); // fork: auto disk cache
+     }
+ 
+     void pre_decode() {
+@@ -3599,10 +3689,14 @@ private:
+ 
+                             const bool is_stateless_task = slot.task->type == SERVER_TASK_TYPE_EMBEDDING || slot.task->type == SERVER_TASK_TYPE_RERANK;
+ 
++                            shared_prefix_note(slot); // fork: auto disk cache
++
+                             if (slot.task->params.cache_prompt && !is_stateless_task) {
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+ 
++                                auto_restore_lookup(slot, input_tokens, n_past); // fork: auto disk cache
++
+                                 // the children start from the shared prefix, do not go past it
+                                 if (slot.task->n_tokens_shared > 0) {
+                                     n_past = std::min(n_past, slot.task->n_tokens_shared);
+@@ -3689,7 +3783,19 @@ private:
+                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
+ 
+                             // the largest pos_min required for a checkpoint to be useful
+-                            const auto pos_min_thold = std::max(0, pos_next - n_swa - (has_new_tokens ? 0 : 1));
++                            // llama_memory_hybrid[_iswa]::seq_pos_min() returns max(attn_min, recr_min), and the
++                            // recurrent side keeps a single live cell whose pos is the LAST decoded position. So for
++                            // any memory with a recurrent component pos_min is a TAIL, not an oldest-available
++                            // position, and backing it off by n_swa makes the gate below fire even for a strict
++                            // extension that needs no rewind at all. Only apply the back-off when pos_min is a real
++                            // window start (PART, i.e. pure-SWA attention).
++                            const bool pos_min_is_tail = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                                                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
++                            const auto pos_min_thold = std::max(0, pos_next - (pos_min_is_tail ? 0 : n_swa) - (has_new_tokens ? 0 : 1));
++
++                            if (restore_continue(slot, n_past, pos_next)) { // fork: auto disk cache
++                                return;
++                            }
+ 
+                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+@@ -3741,7 +3847,9 @@ private:
+                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
+                                 }
+ 
+-                                if (pos_min >= pos_min_thold) {
++                                const bool restored_extend_only = restored_extend_only_get(slot, has_new_tokens, pos_min_is_tail, n_past); // fork: auto disk cache
++
++                                if (pos_min >= pos_min_thold && !restored_extend_only) {
+                                     // search for a context checkpoint
+                                     const auto it = std::find_if(
+                                         slot.prompt.checkpoints.rbegin(),
+@@ -3753,7 +3861,11 @@ private:
+                                             if (cur.pos_max > pos_next) {
+                                                 return false;
+                                             }
+-                                            return cur.pos_min < pos_min_thold || cur.pos_min == 0;
++                                            // NOTE: no `cur.pos_min == pos_min_thold` clause. With the tail-aware
++                                            // threshold, pos_min_thold == pos_next for tail memories, so such a
++                                            // checkpoint restores to p0 == cell.pos and the following partial seq_rm
++                                            // on a recurrent cache with n_rs_seq == 0 returns false -> GGML_ABORT.
++                                            return cur.pos_min == 0 || cur.pos_min < pos_min_thold;
+                                         }
+                                     );
+ 
+@@ -3991,6 +4119,10 @@ private:
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        if (prefill_nodes_stop(slot)) { // fork: auto disk cache
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -4442,10 +4581,13 @@ private:
+                 } else {
+                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                 }
+-                slot.spec_i_batch.clear();
+-
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
++                // the row the last accepted token was sampled from, for the logits capture below
++                const int32_t i_row_last = accepted.size() <= slot.spec_i_batch.size() ?
++                    slot.spec_i_batch[accepted.size() - 1] : -1;
++                slot.spec_i_batch.clear();
++
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+                 const bool use_ckpt_tgt =

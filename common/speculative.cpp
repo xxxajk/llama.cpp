@@ -215,6 +215,8 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    // the target position the get_state() blob belongs to, -1 when unknown
+    virtual llama_pos get_state_pos(llama_seq_id /*seq_id*/) const { return -1; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -951,13 +953,20 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             return false;
         }
 
-        const llama_pos          pos = pending_pos_last[seq_id];
+        const llama_pos          pos = get_state_pos(seq_id);
         const std::vector<float> & g = pending_g_last[seq_id];
 
         data.resize(sizeof(llama_pos) + g.size() * sizeof(float));
         std::memcpy(data.data(),                     &pos,     sizeof(llama_pos));
         std::memcpy(data.data() + sizeof(llama_pos), g.data(), g.size() * sizeof(float));
         return true;
+    }
+
+    llama_pos get_state_pos(llama_seq_id seq_id) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return -1;
+        }
+        return pending_pos_last[seq_id];
     }
 
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
@@ -1948,6 +1957,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+    // Target position p that pending_h[seq] is h_p of, -1 when unknown. Lets get_state() stamp the
+    // carry-over so a restore (context checkpoint, disk cache) can put back the h that belongs to
+    // the restored tail instead of whatever this sequence processed last.
+    std::vector<llama_pos> pending_pos;
 
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
@@ -1956,6 +1969,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
+    std::vector<llama_pos> verify_pos_first; // target position of verify_h row 0, -1 when unknown
+
+    static constexpr uint32_t STATE_TAG = 0x4d545048; // "MTPH": tags get_state() blobs as this impl's
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -2034,6 +2050,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        pending_pos.assign(n_seq, -1);
+        verify_pos_first.assign(n_seq, -1);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2237,6 +2255,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             std::memcpy(pending_h[seq_id].data(),
                     verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+            verify_pos_first[seq_id] = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+            pending_pos[seq_id]      = batch_in.tokens[i_batch_end[seq_id]].pos[0];
         }
 
         return true;
@@ -2428,30 +2448,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+        pending_pos[seq_id] = verify_pos_first[seq_id] < 0 ? -1 : verify_pos_first[seq_id] + i_h;
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || pending_pos[seq_id] < 0) {
             return false;
         }
-
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        data.resize(row_bytes);
-        std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+        const llama_pos pos = get_state_pos(seq_id);
+        const size_t    hb  = (size_t) n_embd * sizeof(float);
+        data.resize(sizeof(uint32_t) + sizeof(llama_pos) + hb);
+        std::memcpy(data.data(),                                        &STATE_TAG, sizeof(uint32_t));
+        std::memcpy(data.data() + sizeof(uint32_t),                     &pos,       sizeof(llama_pos));
+        std::memcpy(data.data() + sizeof(uint32_t) + sizeof(llama_pos), pending_h[seq_id].data(), hb);
         return true;
+    }
+
+    llama_pos get_state_pos(llama_seq_id seq_id) const override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return -1;
+        }
+        return pending_pos[seq_id];
     }
 
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        if (data.size() != row_bytes) {
+        const size_t hb = (size_t) n_embd * sizeof(float);
+        uint32_t tag = 0;
+        if (data.size() != sizeof(uint32_t) + sizeof(llama_pos) + hb) {
             return;
         }
-        std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        std::memcpy(&tag, data.data(), sizeof(uint32_t));
+        if (tag != STATE_TAG) {
+            return;
+        }
+        llama_pos pos = -1;
+        std::memcpy(&pos, data.data() + sizeof(uint32_t), sizeof(llama_pos));
+        std::memcpy(pending_h[seq_id].data(), data.data() + sizeof(uint32_t) + sizeof(llama_pos), hb);
+        pending_pos[seq_id]   = pos;
+        verify_h_rows[seq_id] = 0; // the verify rows belong to the state this replaced
     }
+
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
@@ -3695,6 +3734,22 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         if (impl->get_state(seq_id, data)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool common_speculative_get_state_at(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data, llama_pos & pos) {
+    pos = -1;
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (auto & impl : spec->impls) {
+        if (impl->get_state(seq_id, data)) {
+            pos = impl->get_state_pos(seq_id);
             return true;
         }
     }

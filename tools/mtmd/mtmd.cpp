@@ -5094,6 +5094,44 @@ static int32_t mtmd_input_chunk_save_impl(const mtmd_input_chunk * chunk, std::v
     }
 }
 
+bool mtmd_input_chunk_is_placeholder(const mtmd_input_chunk * chunk) {
+    return chunk->is_placeholder();
+}
+
+mtmd_input_chunk * mtmd_input_chunk_init_stub(const mtmd_context * ctx, bool is_audio, const char * id, uint32_t n_tokens, llama_pos n_pos, uint32_t nx, uint32_t ny) {
+    (void)ctx; // not used for stub creation
+    (void)n_pos; // derived from geometry
+    try {
+        auto chunk = new mtmd_input_chunk();
+        if (is_audio) {
+            chunk->type = MTMD_INPUT_CHUNK_TYPE_AUDIO;
+            chunk->tokens_audio = std::make_unique<mtmd_audio_tokens>();
+            chunk->tokens_audio->n_tokens = n_tokens;
+            chunk->tokens_audio->id = id ? id : "";
+        } else {
+            chunk->type = MTMD_INPUT_CHUNK_TYPE_IMAGE;
+            chunk->tokens_image = std::make_unique<mtmd_image_tokens>();
+            chunk->tokens_image->nx = nx;
+            chunk->tokens_image->ny = ny;
+            chunk->tokens_image->id = id ? id : "";
+            // create placeholder entries so that n_tokens() returns the correct value
+            // for MTMD_POS_TYPE_NORMAL: n_tokens() = nx * ny * n_entries
+            if (nx > 0 && ny > 0) {
+                uint32_t n_entries = n_tokens / (nx * ny);
+                if (n_entries == 0) n_entries = 1;
+                chunk->tokens_image->batch_f32.entries.resize(n_entries);
+                for (auto & entry : chunk->tokens_image->batch_f32.entries) {
+                    entry.set_size({ (int)nx, (int)ny }, /*is_placeholder=*/true, /*is_audio=*/false);
+                }
+            }
+        }
+        return chunk;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
 mtmd_input_chunk * mtmd_input_chunk_get_placeholder(const mtmd_input_chunk * chunk) {
     // this is hacky, but still faster than copy the whole batch data
     std::vector<char> buf;

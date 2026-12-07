@@ -229,7 +229,20 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
-| `--slot-save-path PATH` | path to save slot kv cache (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
+| `--slot-save-path PATH` | path to save slot kv cache to (default: disabled); this flag alone never deletes files. eviction/bounded-store behaviour applies only under --slot-save-auto<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
+| `--slot-save-max-count N` | max number of snapshots kept in the --slot-save-auto cache (treated as a dedicated dir); oldest are evicted; no effect without --slot-save-auto (default: 0, 0 = unlimited)<br/>(env: LLAMA_ARG_SLOT_SAVE_MAX_COUNT) |
+| `--slot-save-max-mb N` | max total size (MiB) of the --slot-save-auto cache store; oldest snapshots are evicted; no effect without --slot-save-auto (default: 0, 0 = unlimited)<br/>(env: LLAMA_ARG_SLOT_SAVE_MAX_MB) |
+| `--slot-save-auto` | automatically restore/save prompt KV to/from --slot-save-path across requests and restarts (transparent disk prompt cache); requires --slot-save-path (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_AUTO) |
+| `--slot-save-block N` | token-ID hash block size for the auto disk cache index; reuse granularity is one block (default: 256)<br/>(env: LLAMA_ARG_SLOT_SAVE_BLOCK) |
+| `--slot-save-idle-seconds N` | flush a slot's warm KV to the auto disk cache after N seconds of idleness, so a lone request survives a crash and is visible to peer instances without further traffic; requires --slot-save-auto (default: 60, -1 = disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_IDLE_SECONDS) |
+| `--slot-save-node-system, --no-slot-save-node-system` | auto disk cache: publish a node at the end of the leading system context (system and developer messages, tools, the template's own preamble; found by rendering the chat template, for every template) while a cold prompt prefills, so other conversations sharing that system prompt restore it; a request with only a system prompt caches all of it (default: enabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_SYSTEM) |
+| `--slot-save-node-prompt {off,cold,on}` | auto disk cache: publish a node at the end of the last user message while the prompt prefills, so a resend, regenerate or edit of the response restores it even on models that cannot rewind a longer snapshot (recurrent, hybrid, sliding-window past one window); 'cold' only for prompts that got essentially no reuse, 'on' whenever a block of new prompt precedes it (use it for clients that drop the previous reasoning or rewrite answers, and for regenerate or edit after a restart), 'off' never. Takes effect with --slot-save-auto (default: cold)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_PROMPT) |
+| `--slot-save-node-response, --no-slot-save-node-response` | auto disk cache: save the conversation as soon as each response completes, instead of only on idle, on reclaim and at shutdown (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_RESPONSE) |
+| `--slot-save-node-tool, --no-slot-save-node-tool` | auto disk cache: save the conversation when a response ends in tool calls (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_NODE_TOOL) |
+| `--slot-save-on-reclaim, --no-slot-save-on-reclaim` | auto disk cache: save a slot's conversation before a request from a different conversation takes the slot (default: enabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_ON_RECLAIM) |
+| `--slot-save-incremental` | for the auto disk cache, save only the KV delta added since the last checkpoint instead of a complete snapshot each time (much less disk/PCIe write for a growing conversation); hybrid/SWA models still write their recurrent/sliding-window state whole. Requires --slot-save-auto (default: complete snapshots)<br/>(env: LLAMA_ARG_SLOT_SAVE_INCREMENTAL) |
+| `--slot-save-context-min-tokens N` | minimum block-aligned length of the shared leading context (system + developer + tool + RAG, everything before the first user turn) for the auto disk cache to persist it ONCE as a deduplicated base checkpoint; N chats sharing that prefix then each save only their own small delta. Effective floor is max(--slot-save-block, N). Pure-attention text models only. Requires --slot-save-auto (default: 4096)<br/>(env: LLAMA_ARG_SLOT_SAVE_CONTEXT_MIN_TOKENS) |
+| `--slot-restore-min-tokens N` | skip the auto disk cache restore (reprocess the prompt instead) when the byte-verified matched prefix is shorter than N tokens — for a near-cold slot, reprocessing a tiny prefix beats paying the multi-GB disk read. Must be <= --slot-save-context-min-tokens (default: 0 = never skip; opt-in, no behaviour change)<br/>(env: LLAMA_ARG_SLOT_RESTORE_MIN_TOKENS) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--media-allow-private-urls` | allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses)<br/>(env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS) |
 | `--models-dir PATH` | directory containing models for the router server (default: disabled)<br/>(env: LLAMA_ARG_MODELS_DIR) |
@@ -420,6 +433,8 @@ Related flags: `--cors-origins`, `--cors-methods`, `--cors-headers`, `--cors-cre
 ### Running behind a proxy
 
 If your host reaches the internet through a corporate proxy, export `HTTP_PROXY` and `HTTPS_PROXY` before running commands that download models (e.g. `export HTTPS_PROXY=http://proxy.example.com:8080`). Hosts listed in `NO_PROXY` and loopback addresses are contacted directly.
+
+The automatic disk prompt cache (`--slot-save-auto`, fork) is documented in [README-disk-cache.md](README-disk-cache.md).
 
 ## Build
 
@@ -1275,6 +1290,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to save the slot's prompt cache. The file will be saved in the directory specified by the `--slot-save-path` server parameter.
 
+The file is in upstream's format. On recurrent and hybrid models (and any model whose memory cannot be trimmed back by one token) a `.logits` sidecar is also written next to it, so that resending exactly the saved prompt after a restore emits its first token without re-processing the prompt. Filenames starting with `auto-` are reserved for the automatic disk cache and are refused. A `.fp` sidecar records the model and projector identity for the restore check. The file is written to a temporary name and renamed into place, so a failed save leaves the previous file and its sidecars as they were. A restore leaves a speculative draft context (MTP) cold; only the automatic disk cache saves draft state.
+
 **Response format**
 
 ```json
@@ -1294,6 +1311,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 *Options:*
 
 `filename`: Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the `--slot-save-path` server parameter.
+
+Reads upstream's format, and its older plain token lists. A file with a `.meta` sidecar (an automatic disk cache unit, including a delta whose parents are composed, or a media save from an older fork build) is restored through the disk cache's path (see [Manual `/slots` save/restore with multimodal](#manual-slots-saverestore-with-multimodal)).
 
 **Response format**
 

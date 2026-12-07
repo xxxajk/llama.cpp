@@ -154,6 +154,29 @@ struct llama_memory_i {
     // state write/read
     //
 
+    // fork: incremental and partial state loads (disk cache)
+    // write only the cells whose position is in [p0, p1) (half-open); p0 < 0 => from the start,
+    // p1 < 0 => to the end (both < 0 => the whole sequence). The default writes the whole sequence,
+    // so a memory type that does not override this stays correct (just non-incremental). Bounded /
+    // recurrent state is always written whole. Override to serialise incremental attention deltas.
+    virtual void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const {
+        (void) p0;
+        (void) p1;
+        state_write(io, seq_id, flags);
+    }
+
+    // whether state_read accepts LLAMA_STATE_SEQ_FLAGS_SKIP_POSITIONAL (read past the positional K/V and
+    // apply only the side-state); a memory type that does not override this refuses the flag
+    virtual bool state_can_skip_positional() const {
+        return false;
+    }
+
+    // whether state_read accepts LLAMA_STATE_SEQ_FLAGS_SKIP_SIDE (apply the positional K/V and read past the
+    // side-state); a memory type that does not override this refuses the flag
+    virtual bool state_can_skip_side() const {
+        return false;
+    }
+
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
 };

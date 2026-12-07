@@ -213,6 +213,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek(params);
         case LLM_ARCH_DEEPSEEK2:
             return new llama_model_deepseek2(params);
+        case LLM_ARCH_INSTELLA_MOE: // fork: InstellaMoE
+            // TODO: fork - llama_model_instella_moe implementation file missing
+            // return new llama_model_instella_moe(params);
+            return nullptr;
         case LLM_ARCH_DEEPSEEK2OCR:
             return new llama_model_deepseek2ocr(params);
         case LLM_ARCH_DEEPSEEK32:
@@ -339,6 +343,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_lfm2(params);
         case LLM_ARCH_LFM2MOE:
             return new llama_model_lfm2moe(params);
+        case LLM_ARCH_INKLING: // fork: Inkling
+            // TODO: fork - llama_model_inkling implementation file missing
+            // return new llama_model_inkling(params);
+            return nullptr;
         case LLM_ARCH_LFM3:
             return new llama_model_lfm3(params);
         case LLM_ARCH_ZAYA1:
@@ -2805,6 +2813,7 @@ void llama_model::print_info() const {
 
         if (arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_DEEPSEEK2OCR ||
                 arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
+                arch == LLM_ARCH_INSTELLA_MOE || // fork: InstellaMoE
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
                 arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
                 arch == LLM_ARCH_HY_V4_FLASH) {
@@ -3451,7 +3460,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_idx = [&](uint32_t il) {
                             return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
                         };
-                    } else if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_ZAYA1) {
+                    } else if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_ZAYA1) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -3811,6 +3820,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_MAMBA:
         case LLM_ARCH_MAMBA2:
         case LLM_ARCH_JAMBA:
+        case LLM_ARCH_INKLING: // fork: Inkling
         case LLM_ARCH_JINA_BERT_V2:
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
@@ -3850,6 +3860,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_ARCTIC:
         case LLM_ARCH_DEEPSEEK:
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_INSTELLA_MOE: // fork: InstellaMoE
         case LLM_ARCH_DEEPSEEK2OCR:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DEEPSEEK4:
@@ -4026,6 +4037,16 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
 
 float llama_model_rope_freq_scale_train(const llama_model * model) {
     return model->hparams.rope_freq_scale_train;
+}
+
+uint32_t llama_model_n_ctx_orig_longrope(const llama_model * model) {
+    // mirrors llama_model::get_rope_factors: rope_freqs wins, otherwise n_ctx_seq picks long or short
+    for (const auto & layer : model->layers) {
+        if (layer.rope_freqs == nullptr && layer.rope_long != layer.rope_short) {
+            return model->hparams.n_ctx_orig_yarn;
+        }
+    }
+    return 0;
 }
 
 int32_t llama_model_meta_val_str(const llama_model * model, const char * key, char * buf, size_t buf_size) {
